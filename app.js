@@ -1768,23 +1768,29 @@ function Insumos({ insumos, setInsumos, co2Cambios, actualizarCo2, ventas, produ
             ⚠️ Hay {co2.invalidos.length} registro(s) con un costo que no parece correcto (en rojo). Mientras no los corrijas no se usan para calcular el costo del CO2. Tocá ✎ para corregirlos.
           </p>
         )}
-        <TableBox headers={["Fecha", "Por", "Costo tanque", "Vasos en el tramo", ""]}
-          rows={cambiosOrdenados.map((c) => {
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {cambiosOrdenados.map((c) => {
             const tramo = co2.tramos.find((t) => t.id === c.id);
-            return [
-              fmtDateTime(c.fecha),
-              c.usuario,
-              c.costoTanque
-                ? (costoTanqueValido(c.costoTanque) ? fmtGs(c.costoTanque) : <span style={{ color: "#B91C1C", fontWeight: 700 }}>⚠️ {fmtGs(c.costoTanque)}</span>)
-                : "-",
-              tramo ? tramo.vasos : (co2.tramoAbierto?.id === c.id ? `${co2.tramoAbierto.vasos} (en curso)` : "-"),
-              <span style={{ whiteSpace: "nowrap" }}>
-                <button style={styles.iconButtonSm} title="Editar" onClick={() => setEditandoCO2(c)}>✎</button>
-                <button style={{ ...styles.iconButtonSm, color: "#B91C1C", marginLeft: 4 }} title="Eliminar" onClick={() => borrarCambioCO2(c)}>🗑</button>
-              </span>,
-            ];
+            const vasos = tramo ? `${tramo.vasos} vasos` : (co2.tramoAbierto?.id === c.id ? `${co2.tramoAbierto.vasos} vasos (en curso)` : "sin dato de vasos");
+            const malo = c.costoTanque && !costoTanqueValido(c.costoTanque);
+            return (
+              <div key={c.id} style={{ ...styles.productRow, alignItems: "center", borderColor: malo ? "#B91C1C" : undefined }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{fmtDateTime(c.fecha)}</div>
+                  <div style={{ fontSize: 12, color: "#B08968" }}>{c.usuario} · {vasos}</div>
+                  <div style={{ fontSize: 14, marginTop: 2, wordBreak: "break-word", ...(malo ? { color: "#B91C1C", fontWeight: 700 } : {}) }}>
+                    {c.costoTanque ? `${malo ? "⚠️ " : ""}${fmtGs(c.costoTanque)}` : "Sin costo"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button style={styles.iconButtonSm} title="Editar" onClick={() => setEditandoCO2(c)}>✎</button>
+                  <button style={{ ...styles.iconButtonSm, color: "#B91C1C" }} title="Eliminar" onClick={() => borrarCambioCO2(c)}>🗑</button>
+                </div>
+              </div>
+            );
           })}
-          empty="Sin cambios registrados" />
+          {cambiosOrdenados.length === 0 && <p style={{ color: "#B08968" }}>Sin cambios registrados</p>}
+        </div>
       </div>
 
       {showCO2 && <CambioCO2AdminModal ultimoCosto={ultimoCostoValido} onClose={() => setShowCO2(false)} onConfirm={registrarCambioAdmin} />}
