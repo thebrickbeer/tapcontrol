@@ -91,6 +91,26 @@ function construirLineasApertura(caja, config) {
 // tanque registrados y de cuántos chops se vendieron entre un cambio y el siguiente.
 // Solo usa los últimos 5 "tramos cerrados" (con cambio siguiente ya registrado) para que el
 // número se vaya ajustando solo con el tiempo, en vez de depender de un único dato raro.
+// Un tanque de CO2 cuesta del orden de ₲ 250.000. Un monto mayor a este tope es casi seguro un error de
+// tipeo (por ejemplo, haber escrito la fecha dentro del monto) y no se usa para calcular costos.
+const CO2_COSTO_MAX = 5000000;
+const costoTanqueValido = (n) => Number.isFinite(Number(n)) && Number(n) > 0 && Number(n) <= CO2_COSTO_MAX;
+
+// Revisa el costo tipeado. Devuelve { error } si no se puede guardar, o { aviso } si hay que confirmarlo.
+function revisarCostoTanque(texto, ultimo) {
+  const n = Number(texto);
+  if (String(texto).trim() === "" || !(n > 0)) return { error: "Ingresá el costo del tanque." };
+  if (!Number.isInteger(n)) return { error: "Ingresá el monto en guaraníes, sin decimales." };
+  if (n > CO2_COSTO_MAX) return { error: `${fmtGs(n)} es demasiado para un tanque (máximo ${fmtGs(CO2_COSTO_MAX)}). ¿Escribiste la fecha dentro del monto? Poné solo el costo.` };
+  if (ultimo && costoTanqueValido(ultimo) && (n > Number(ultimo) * 1.5 || n < Number(ultimo) / 1.5)) {
+    return { aviso: `El costo (${fmtGs(n)}) es muy distinto al del tanque anterior (${fmtGs(ultimo)}). ¿Es correcto?` };
+  }
+  return {};
+}
+
+// Convierte una fecha ISO al formato que usa <input type="datetime-local"> (hora local).
+const isoALocalInput = (iso) => { const d = new Date(iso); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+
 function calcularCostoCO2(co2Cambios, ventas, productos, cubiertoDesde) {
   const ordenados = [...co2Cambios].sort((a, b) => new Date(a.fecha) - new Date(b.fecha));
   const chopIds = new Set(productos.filter((p) => p.categoria === "chop" && p.usaCO2 !== false).map((p) => p.id));
@@ -104,7 +124,7 @@ function calcularCostoCO2(co2Cambios, ventas, productos, cubiertoDesde) {
   for (let i = 0; i < ordenados.length - 1; i++) {
     const actual = ordenados[i];
     const siguiente = ordenados[i + 1];
-    if (!actual.costoTanque) continue;
+    if (!costoTanqueValido(actual.costoTanque)) continue; // sin costo, o con un monto imposible
     // Si las ventas de ese tramo no están cargadas todavía, no se puede contar bien: se saltea.
     if (cubiertoDesde && actual.fecha < cubiertoDesde) continue;
     const vasos = vasosVendidosEntre(actual.fecha, siguiente.fecha);
@@ -122,7 +142,8 @@ function calcularCostoCO2(co2Cambios, ventas, productos, cubiertoDesde) {
     ? ultimosCerrados.reduce((s, t) => s + t.costoPorVaso, 0) / ultimosCerrados.length
     : 0;
 
-  return { costoPorVaso, tramos, tramoAbierto, suficienteData: ultimosCerrados.length > 0 };
+  const invalidos = ordenados.filter((c) => c.costoTanque && !costoTanqueValido(c.costoTanque)).map((c) => c.id);
+  return { costoPorVaso, tramos, tramoAbierto, invalidos, suficienteData: ultimosCerrados.length > 0 };
 }
 
 // Firma corta de los cambios de tanque (fecha/costo): si cambia, hay que recalcular el costo guardado.
@@ -130,7 +151,7 @@ function co2Firma(cambios) {
   const txt = [...cambios].sort((a, b) => new Date(a.fecha) - new Date(b.fecha)).map((c) => `${c.id}:${c.fecha}:${c.costoTanque || 0}`).join("|");
   let h = 5381;
   for (let i = 0; i < txt.length; i++) h = ((h * 33) ^ txt.charCodeAt(i)) >>> 0;
-  return `${cambios.length}-${h}`;
+  return `v2-${cambios.length}-${h}`; // v2: fuerza recalcular el costo guardado con la regla de montos válidos
 }
 // Fecha desde la que hacen falta las ventas para calcular el costo (últimos 5 tramos + 1 de margen).
 function co2Necesario(cambios) {
@@ -181,8 +202,8 @@ const SEED_PRODUCTS = [
 
 // ---------- Firestore wrapper (colección "tapcontrol", un doc por lista) ----------
 const coll = () => db.collection("tapcontrol");
-const APP_VERSION = "2.3.5";
-const APP_VERSION_FECHA = "21/11/2026";
+const APP_VERSION = "2.3.6";
+const APP_VERSION_FECHA = "26/12/2026";
 function persist(docName, items) {
   return coll().doc(docName).set({ items });
 }
@@ -405,6 +426,23 @@ function App() {
   const persistConfig = async (next) => { setConfig(next); await coll().doc("config").set(next); };
   const persistInsumos = async (next) => { setInsumos(next); await persist("insumos", next); };
   const persistCo2Cambios = async (next) => { setCo2Cambios(next); await persist("co2", next); };
+  // Agrega / edita / borra cambios de tanque leyendo SIEMPRE la lista actual del servidor (transacción),
+  // para no pisar lo que otra caja haya registrado un segundo antes. Devuelve true si se guardó.
+  const actualizarCo2 = async (fn) => {
+    try {
+      await db.runTransaction(async (tx) => {
+        const ref = coll().doc("co2");
+        const snap = await tx.get(ref);
+        const items = snap.exists ? snap.data().items || [] : [];
+        tx.set(ref, { items: fn(items) });
+      });
+      return true;
+    } catch (e) {
+      console.error("Error guardando cambios de CO2:", e);
+      showToast("⚠️ NO se pudo guardar el cambio de tanque. Revisá la conexión e intentá de nuevo.");
+      return false;
+    }
+  };
   const persistGastos = async (next) => { setGastos(next); await persist("gastos", next); };
 
   const activeCaja = cajas.find((c) => c.id === activeCajaId);
@@ -539,10 +577,10 @@ function App() {
           onIrACierre={() => setView("cierre")}
           showToast={showToast}
           config={config}
-          ultimoCostoCO2={co2Cambios.length > 0 ? [...co2Cambios].sort((a, b) => new Date(b.fecha) - new Date(a.fecha))[0].costoTanque : null}
+          ultimoCostoCO2={(() => { const v = [...co2Cambios].filter((c) => costoTanqueValido(c.costoTanque)).sort((a, b) => new Date(b.fecha) - new Date(a.fecha))[0]; return v ? v.costoTanque : null; })()}
           onCambioCO2={async ({ usuario, costoTanque }) => {
-            await persistCo2Cambios([...co2Cambios, { id: uid(), fecha: nowISO(), usuario, costoTanque }]);
-            showToast("Cambio de tanque de CO2 registrado");
+            const ok = await actualizarCo2((items) => [...items, { id: uid(), fecha: nowISO(), usuario, costoTanque }]);
+            if (ok) showToast("Cambio de tanque de CO2 registrado");
           }}
         />
       )}
@@ -589,6 +627,7 @@ function App() {
           setInsumos={persistInsumos}
           co2Cambios={co2Cambios}
           setCo2Cambios={persistCo2Cambios}
+          actualizarCo2={actualizarCo2}
           gastos={gastos}
           setGastos={persistGastos}
           cargarVentasDesde={cargarVentasDesde}
@@ -940,16 +979,31 @@ function CheckoutModal({ cartDetailed, onClose, onConfirm }) {
 
 function CambioCO2Modal({ ultimoCosto, onClose, onConfirm }) {
   const [costoTanque, setCostoTanque] = useState(ultimoCosto ? String(ultimoCosto) : "");
+  const bloqueo = useRef(false); // evita registrar dos veces por un doble toque
+  const rev = revisarCostoTanque(costoTanque, ultimoCosto);
+  const confirmar = () => {
+    if (bloqueo.current || rev.error) return;
+    if (rev.aviso && !window.confirm(rev.aviso)) return;
+    bloqueo.current = true;
+    onConfirm(Number(costoTanque));
+  };
   return (
     <ModalWrap onClose={onClose} title="🔄 Cambio de tanque de CO2">
-      <p style={{ color: "#7C5E3C", fontSize: 13, marginBottom: 12 }}>
+      <p style={{ color: "#7C5E3C", fontSize: 13, marginBottom: 8 }}>
         Registrá el cambio para que el sistema pueda estimar solo cuánto sale el CO2 de cada chop, según cuántos vasos salen por tanque.
       </p>
-      <label style={styles.label}>Costo del tanque (₲) — obligatorio</label>
-      <input style={styles.input} type="number" value={costoTanque} onChange={(e) => setCostoTanque(e.target.value)} placeholder="Ej: 180000" />
-      <button style={{ ...styles.primaryButton, marginTop: 16, opacity: Number(costoTanque) > 0 ? 1 : 0.5 }}
-        disabled={!(Number(costoTanque) > 0)}
-        onClick={() => onConfirm(Number(costoTanque))}>
+      <p style={{ color: "#7C5E3C", fontSize: 13, marginBottom: 12 }}>
+        Se guarda con la fecha y hora de ahora (<b>{fmtDateTime(nowISO())}</b>). <b>No hace falta escribir la fecha</b>: solo el costo del tanque.
+      </p>
+      <label style={styles.label}>Costo del tanque (₲) — solo el monto</label>
+      <input style={styles.input} type="number" inputMode="numeric" value={costoTanque}
+        onFocus={(e) => e.target.select()} onChange={(e) => setCostoTanque(e.target.value)} placeholder="Ej: 250000" />
+      {rev.error
+        ? (String(costoTanque).trim() !== "" && <div style={{ color: "#B91C1C", fontSize: 12, marginTop: 6 }}>{rev.error}</div>)
+        : <div style={{ color: "#166534", fontSize: 13, marginTop: 6, fontWeight: 700 }}>= {fmtGs(Number(costoTanque))}</div>}
+      <button style={{ ...styles.primaryButton, marginTop: 16, opacity: rev.error ? 0.5 : 1 }}
+        disabled={!!rev.error}
+        onClick={confirmar}>
         Registrar cambio
       </button>
     </ModalWrap>
@@ -1135,7 +1189,7 @@ function Cierre({ caja, ventas, movimientos, onBack, onCerrar, onFinalizar, show
 }
 
 // ================= BACK OFFICE =================
-function BackOffice({ onBack, productos, setProductos, cajas, setCajas, ventas, setVentas, movimientos, usuarios, setUsuarios, config, setConfig, showToast, insumos, setInsumos, co2Cambios, setCo2Cambios, gastos, setGastos, cargarVentasDesde, cubiertoDesde, cargandoHist, costoCO2PorVaso }) {
+function BackOffice({ onBack, productos, setProductos, cajas, setCajas, ventas, setVentas, movimientos, usuarios, setUsuarios, config, setConfig, showToast, insumos, setInsumos, co2Cambios, setCo2Cambios, actualizarCo2, gastos, setGastos, cargarVentasDesde, cubiertoDesde, cargandoHist, costoCO2PorVaso }) {
   const [tab, setTab] = useState("reportes");
   return (
     <div style={styles.boLayout}>
@@ -1157,7 +1211,7 @@ function BackOffice({ onBack, productos, setProductos, cajas, setCajas, ventas, 
         {tab === "insumos" && (
           <Insumos
             insumos={insumos} setInsumos={setInsumos}
-            co2Cambios={co2Cambios} setCo2Cambios={setCo2Cambios}
+            co2Cambios={co2Cambios} actualizarCo2={actualizarCo2}
             ventas={ventas} productos={productos} showToast={showToast}
             cargarVentasDesde={cargarVentasDesde} cubiertoDesde={cubiertoDesde} cargandoHist={cargandoHist}
           />
@@ -1625,9 +1679,10 @@ function DatosNegocio({ config, setConfig, showToast }) {
 
 // ================= USUARIOS (cajeros + contraseña admin) =================
 // ================= INSUMOS (vasos, botellas, etc.) + CO2 =================
-function Insumos({ insumos, setInsumos, co2Cambios, setCo2Cambios, ventas, productos, showToast, cargarVentasDesde, cubiertoDesde, cargandoHist }) {
+function Insumos({ insumos, setInsumos, co2Cambios, actualizarCo2, ventas, productos, showToast, cargarVentasDesde, cubiertoDesde, cargandoHist }) {
   const [editing, setEditing] = useState(null);
   const [showCO2, setShowCO2] = useState(false);
+  const [editandoCO2, setEditandoCO2] = useState(null);
 
   const guardarInsumo = (data) => {
     if (data.id) setInsumos(insumos.map((i) => (i.id === data.id ? data : i)));
@@ -1642,12 +1697,29 @@ function Insumos({ insumos, setInsumos, co2Cambios, setCo2Cambios, ventas, produ
   const co2 = calcularCostoCO2(co2Cambios, ventas, productos, cubiertoDesde);
   const cambiosOrdenados = [...co2Cambios].sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
 
-  const registrarCambioAdmin = (costoTanque, fecha) => {
-    setCo2Cambios([...co2Cambios, { id: uid(), fecha: fecha || nowISO(), usuario: "Admin", costoTanque }]);
-    setShowCO2(false);
-    showToast("Cambio de tanque registrado");
+  // Último costo válido (para comparar y avisar si el nuevo es muy distinto).
+  const ultimoCostoValido = (cambiosOrdenados.find((c) => costoTanqueValido(c.costoTanque)) || {}).costoTanque;
+
+  const registrarCambioAdmin = async (costoTanque, fecha) => {
+    const ok = await actualizarCo2((items) => [...items, { id: uid(), fecha: fecha || nowISO(), usuario: "Admin", costoTanque }]);
+    if (ok) { setShowCO2(false); showToast("Cambio de tanque registrado"); }
   };
-  const borrarCambioCO2 = (id) => { setCo2Cambios(co2Cambios.filter((c) => c.id !== id)); showToast("Registro eliminado"); };
+  const guardarEdicionCO2 = async (id, { costoTanque, fecha, usuario }) => {
+    const ok = await actualizarCo2((items) => items.map((c) => {
+      if (c.id !== id) return c;
+      const nuevo = { ...c, costoTanque, fecha, usuario: usuario || c.usuario, editado: nowISO() };
+      // Se guarda el valor anterior (solo la primera vez) para poder auditar qué se corrigió.
+      if (c.costoTanque !== costoTanque && c.costoTanqueOriginal === undefined) nuevo.costoTanqueOriginal = c.costoTanque ?? null;
+      if (c.fecha !== fecha && c.fechaOriginal === undefined) nuevo.fechaOriginal = c.fecha;
+      return nuevo;
+    }));
+    if (ok) { setEditandoCO2(null); showToast("Registro corregido"); }
+  };
+  const borrarCambioCO2 = async (c) => {
+    if (!window.confirm(`¿Eliminar el registro de cambio de tanque del ${fmtDateTime(c.fecha)}? Esto cambia cómo se calcula el costo del CO2.`)) return;
+    const ok = await actualizarCo2((items) => items.filter((x) => x.id !== c.id));
+    if (ok) showToast("Registro eliminado");
+  };
 
   return (
     <div>
@@ -1691,20 +1763,33 @@ function Insumos({ insumos, setInsumos, co2Cambios, setCo2Cambios, ventas, produ
         <button style={{ ...styles.secondaryButton, marginTop: 12 }} onClick={() => setShowCO2(true)}>🔄 Registrar cambio de tanque</button>
 
         <SectionTitle>Historial de cambios</SectionTitle>
-        <TableBox headers={["Fecha", "Por", "Costo tanque", "Vasos en el tramo"]}
+        {co2.invalidos.length > 0 && (
+          <p style={{ color: "#B91C1C", fontSize: 13, marginBottom: 10 }}>
+            ⚠️ Hay {co2.invalidos.length} registro(s) con un costo que no parece correcto (en rojo). Mientras no los corrijas no se usan para calcular el costo del CO2. Tocá ✎ para corregirlos.
+          </p>
+        )}
+        <TableBox headers={["Fecha", "Por", "Costo tanque", "Vasos en el tramo", ""]}
           rows={cambiosOrdenados.map((c) => {
             const tramo = co2.tramos.find((t) => t.id === c.id);
             return [
               fmtDateTime(c.fecha),
               c.usuario,
-              c.costoTanque ? fmtGs(c.costoTanque) : "-",
+              c.costoTanque
+                ? (costoTanqueValido(c.costoTanque) ? fmtGs(c.costoTanque) : <span style={{ color: "#B91C1C", fontWeight: 700 }}>⚠️ {fmtGs(c.costoTanque)}</span>)
+                : "-",
               tramo ? tramo.vasos : (co2.tramoAbierto?.id === c.id ? `${co2.tramoAbierto.vasos} (en curso)` : "-"),
+              <span style={{ whiteSpace: "nowrap" }}>
+                <button style={styles.iconButtonSm} title="Editar" onClick={() => setEditandoCO2(c)}>✎</button>
+                <button style={{ ...styles.iconButtonSm, color: "#B91C1C", marginLeft: 4 }} title="Eliminar" onClick={() => borrarCambioCO2(c)}>🗑</button>
+              </span>,
             ];
           })}
           empty="Sin cambios registrados" />
       </div>
 
-      {showCO2 && <CambioCO2AdminModal onClose={() => setShowCO2(false)} onConfirm={registrarCambioAdmin} />}
+      {showCO2 && <CambioCO2AdminModal ultimoCosto={ultimoCostoValido} onClose={() => setShowCO2(false)} onConfirm={registrarCambioAdmin} />}
+      {editandoCO2 && <CambioCO2AdminModal cambio={editandoCO2} ultimoCosto={ultimoCostoValido} onClose={() => setEditandoCO2(null)}
+        onConfirm={(costoTanque, fecha, usuario) => guardarEdicionCO2(editandoCO2.id, { costoTanque, fecha, usuario })} />}
     </div>
   );
 }
@@ -1727,19 +1812,51 @@ function InsumoForm({ insumo, onClose, onSave }) {
   );
 }
 
-function CambioCO2AdminModal({ onClose, onConfirm }) {
-  const [costoTanque, setCostoTanque] = useState("");
-  const [fecha, setFecha] = useState(() => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); });
+// Sirve para registrar un cambio nuevo y para corregir uno existente (prop "cambio").
+function CambioCO2AdminModal({ cambio, ultimoCosto, onClose, onConfirm }) {
+  const editando = !!cambio;
+  const [costoTanque, setCostoTanque] = useState(editando && costoTanqueValido(cambio.costoTanque) ? String(cambio.costoTanque) : "");
+  const [fecha, setFecha] = useState(() => isoALocalInput(editando ? cambio.fecha : new Date().toISOString()));
+  const [usuario, setUsuario] = useState(editando ? cambio.usuario || "" : "Admin");
+  const [guardando, setGuardando] = useState(false);
+  const bloqueo = useRef(false);
+  // Al comparar con el "anterior" no se cuenta el propio registro que se está editando.
+  const rev = revisarCostoTanque(costoTanque, editando && cambio.costoTanque === Number(ultimoCosto) ? null : ultimoCosto);
+  const fechaValida = fecha && !isNaN(new Date(fecha).getTime());
+  const confirmar = async () => {
+    if (bloqueo.current || rev.error || !fechaValida) return;
+    if (rev.aviso && !window.confirm(rev.aviso)) return;
+    bloqueo.current = true; setGuardando(true);
+    // Si no se tocó la fecha, se conserva tal cual (con sus segundos) en vez de redondearla al minuto.
+    const fechaISO = editando && fecha === isoALocalInput(cambio.fecha) ? cambio.fecha : new Date(fecha).toISOString();
+    try { await onConfirm(Number(costoTanque), fechaISO, usuario.trim()); }
+    finally { bloqueo.current = false; setGuardando(false); }
+  };
   return (
-    <ModalWrap onClose={onClose} title="Registrar cambio de tanque">
+    <ModalWrap onClose={onClose} title={editando ? "Corregir cambio de tanque" : "Registrar cambio de tanque"}>
+      {editando && cambio.costoTanque && !costoTanqueValido(cambio.costoTanque) && (
+        <p style={{ color: "#B91C1C", fontSize: 13, marginBottom: 10 }}>
+          Costo guardado hoy: <b>{fmtGs(cambio.costoTanque)}</b> (no es un monto posible). Cargá el costo real del tanque.
+        </p>
+      )}
       <label style={styles.label}>Fecha y hora</label>
       <input style={styles.input} type="datetime-local" value={fecha} onChange={(e) => setFecha(e.target.value)} />
-      <label style={{ ...styles.label, marginTop: 12 }}>Costo del tanque (₲) — obligatorio</label>
-      <input style={styles.input} type="number" value={costoTanque} onChange={(e) => setCostoTanque(e.target.value)} placeholder="Ej: 180000" />
-      <button style={{ ...styles.primaryButton, marginTop: 16, opacity: Number(costoTanque) > 0 && fecha ? 1 : 0.5 }}
-        disabled={!(Number(costoTanque) > 0 && fecha)}
-        onClick={() => onConfirm(Number(costoTanque), new Date(fecha).toISOString())}>
-        Registrar
+      {editando && (
+        <>
+          <label style={{ ...styles.label, marginTop: 12 }}>Registrado por</label>
+          <input style={styles.input} value={usuario} onChange={(e) => setUsuario(e.target.value)} />
+        </>
+      )}
+      <label style={{ ...styles.label, marginTop: 12 }}>Costo del tanque (₲) — solo el monto</label>
+      <input style={styles.input} type="number" inputMode="numeric" value={costoTanque}
+        onFocus={(e) => e.target.select()} onChange={(e) => setCostoTanque(e.target.value)} placeholder="Ej: 250000" />
+      {rev.error
+        ? (String(costoTanque).trim() !== "" && <div style={{ color: "#B91C1C", fontSize: 12, marginTop: 6 }}>{rev.error}</div>)
+        : <div style={{ color: "#166534", fontSize: 13, marginTop: 6, fontWeight: 700 }}>= {fmtGs(Number(costoTanque))}</div>}
+      <button style={{ ...styles.primaryButton, marginTop: 16, opacity: rev.error || !fechaValida || guardando ? 0.5 : 1 }}
+        disabled={!!rev.error || !fechaValida || guardando}
+        onClick={confirmar}>
+        {guardando ? "Guardando…" : (editando ? "Guardar corrección" : "Registrar")}
       </button>
     </ModalWrap>
   );
